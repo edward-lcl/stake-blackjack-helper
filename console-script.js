@@ -1,6 +1,17 @@
 (function() {
   'use strict';
-  
+
+  // House rules for Stake Originals Blackjack as observed on the live table.
+  // The dealer Monte Carlo (calculateDealerOutcomes) already stops at any total >= 17,
+  // which is S17 behavior; the strategy chart below also reflects S17.
+  // Stake's UI offers no surrender button, so RULES.surrender is false and the chart's
+  // H/R cells fall back to plain hit at decision time.
+  const RULES = {
+    surrender: false,
+    s17: true,
+    das: true
+  };
+
   function readCards() {
     const player = [];
     const dealer = [];
@@ -62,7 +73,7 @@
     8:  {2:"H",3:"H",4:"H",5:"H",6:"H",7:"H",8:"H",9:"H",10:"H","A":"H"},
     9:  {2:"H",3:"DD",4:"DD",5:"DD",6:"DD",7:"H",8:"H",9:"H",10:"H","A":"H"},
     10: {2:"DD",3:"DD",4:"DD",5:"DD",6:"DD",7:"DD",8:"DD",9:"DD",10:"H","A":"H"},
-    11: {2:"DD",3:"DD",4:"DD",5:"DD",6:"DD",7:"DD",8:"DD",9:"DD",10:"DD","A":"DD"},
+    11: {2:"DD",3:"DD",4:"DD",5:"DD",6:"DD",7:"DD",8:"DD",9:"DD",10:"DD","A":"H"},
     12: {2:"H",3:"H",4:"S",5:"S",6:"S",7:"H",8:"H",9:"H",10:"H","A":"H"},
     13: {2:"S",3:"S",4:"S",5:"S",6:"S",7:"H",8:"H",9:"H",10:"H","A":"H"},
     14: {2:"S",3:"S",4:"S",5:"S",6:"S",7:"H",8:"H",9:"H",10:"H","A":"H"},
@@ -77,7 +88,7 @@
     15: {2:"H",3:"H",4:"DD",5:"DD",6:"DD",7:"H",8:"H",9:"H",10:"H","A":"H"},
     16: {2:"H",3:"H",4:"DD",5:"DD",6:"DD",7:"H",8:"H",9:"H",10:"H","A":"H"},
     17: {2:"H",3:"DD",4:"DD",5:"DD",6:"DD",7:"H",8:"H",9:"H",10:"H","A":"H"},
-    18: {2:"S",3:"DD",4:"DD",5:"DD",6:"DD",7:"S",8:"S",9:"H",10:"H","A":"H"},
+    18: {2:"S",3:"DD",4:"DD",5:"DD",6:"DD",7:"S",8:"S",9:"H",10:"H","A":"S"},
     19: {2:"S",3:"S",4:"S",5:"S",6:"S",7:"S",8:"S",9:"S",10:"S","A":"S"},
     20: {2:"S",3:"S",4:"S",5:"S",6:"S",7:"S",8:"S",9:"S",10:"S","A":"S"}
   };
@@ -96,64 +107,75 @@
   };
 
   
-  function handTotal(cards) {
-    let sum = 0;
-    let aces = 0;
-    for (let c of cards) {
-      if (c === "A") {
-        aces++;
-        sum += 11;
-      } else {
-        sum += c;
-      }
+  // handState collapses any 11-valued aces to 1 when the hand would otherwise bust.
+  // `soft` reflects whether an ace is still being counted as 11 *after* demotion, so
+  // A+6+7 = 14 is correctly classified as hard (the ace had to demote), not soft.
+  // The previous `isSoft = cards.includes("A")` check fired on every hand containing
+  // an ace and caused getMove to read from softStrategy for hands that were already hard.
+  function handState(cards) {
+    let sum = 0, aces = 0;
+    for (const c of cards) {
+      if (c === "A") { aces++; sum += 11; } else { sum += c; }
     }
-    while (sum > 21 && aces > 0) {
-      sum -= 10;
-      aces--;
-    }
-    return sum;
+    while (sum > 21 && aces > 0) { sum -= 10; aces--; }
+    return { total: sum, soft: aces > 0 };
   }
-  
-  function isSoft(cards) {
-    return cards.includes("A");
-  }
-  
-  function expandMove(code) {
-    if (code === "DD") return "DOUBLE";
-    if (code === "H/R") return "SURRENDER";
-    if (code === "H/P") return "SPLIT";
-    
-    return {
-      "H": "HIT",
-      "S": "STAND",
-      "D": "DOUBLE",
-      "P": "SPLIT",
-      "R": "SURRENDER"
-    }[code] || "HIT";
-  }
-  
+
+  function handTotal(cards) { return handState(cards).total; }
+  function isSoft(cards) { return handState(cards).soft; }
+
+  // Resolve a strategy code to a concrete move in the context of what's actually legal.
+  // Codes:
+  //   H   = hit
+  //   S   = stand
+  //   DD  = double if 2 cards, otherwise fall back (hit, or stand for soft 18)
+  //   P   = split (only if 2-card pair)
+  //   R   = surrender (only if RULES.surrender and 2 cards)
+  //   H/R = surrender if allowed, else hit
+  //   H/P = split if 2-card pair, else hit
+  // Gating these on legality is necessary because the chart-recommended move isn't
+  // always available — e.g. after a hit on an 11, doubling is no longer legal, and a
+  // multi-card 16 vs 10 can't surrender. Without the fallbacks the overlay would tell
+  // the player to take an unavailable action.
   function getMove(player, dealer) {
-    const total = handTotal(player);
-    const soft = isSoft(player);
-    
+    const { total, soft } = handState(player);
+
     if (total > 21) return "STAND";
-    
-    if (player.length === 2 && player[0] === player[1]) {
+
+    const canSplit = player.length === 2 && player[0] === player[1];
+    const canDouble = player.length === 2;
+    const canSurrender = RULES.surrender && player.length === 2;
+
+    let code = null;
+    if (canSplit) {
       const rank = player[0];
       if (splitStrategy[rank] && splitStrategy[rank][dealer]) {
-        return expandMove(splitStrategy[rank][dealer]);
+        code = splitStrategy[rank][dealer];
       }
     }
-    
-    if (soft) {
+    if (!code && soft) {
       const strat = softStrategy[total];
-      if (strat && strat[dealer]) return expandMove(strat[dealer]);
+      if (strat && strat[dealer]) code = strat[dealer];
     }
-    
-    const strat = hardStrategy[total];
-    if (strat && strat[dealer]) return expandMove(strat[dealer]);
-    
-    if (total >= 18) return "STAND";
+    if (!code) {
+      const strat = hardStrategy[total];
+      if (strat && strat[dealer]) code = strat[dealer];
+    }
+    if (!code) return total >= 18 ? "STAND" : "HIT";
+
+    if (code === "DD") {
+      if (canDouble) return "DOUBLE";
+      // Soft 18 vs 3-6 is chart "DD" only because the double captures positive EV
+      // against a weak dealer; without the double, standing is preferred over hitting
+      // a soft 18. Every other DD fallback hits.
+      return (soft && total === 18) ? "STAND" : "HIT";
+    }
+    if (code === "H/R") return canSurrender ? "SURRENDER" : "HIT";
+    if (code === "H/P") return canSplit ? "SPLIT" : "HIT";
+    if (code === "P")   return canSplit ? "SPLIT" : "HIT";
+    if (code === "R")   return canSurrender ? "SURRENDER" : "HIT";
+    if (code === "H")   return "HIT";
+    if (code === "S")   return "STAND";
     return "HIT";
   }
   
