@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Stake Blackjack Helper",
+  "version": "0.1.0",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "stake-blackjack-helper@local"
+    }
+  },
+  "content_scripts": [{
+    "matches": ["https://stake.com/casino/games/blackjack*"],
+    "js": ["console-script.js"]
+  }]
+}

@@ -12,6 +12,14 @@
     das: true
   };
 
+  // Generation counter — re-pasting the script bumps this so the prior IIFE's
+  // setInterval can detect it's been superseded and exit cleanly. Necessary when the
+  // file is also installed as a content script *and* pasted into the console: without
+  // this, two loops would race against the same DOM nodes.
+  const gen = (window.__bjHelperGen || 0) + 1;
+  window.__bjHelperGen = gen;
+  const isCurrent = () => window.__bjHelperGen === gen;
+
   function readCards() {
     const player = [];
     const dealer = [];
@@ -39,11 +47,14 @@
         const faceContent = card.querySelector('.face-content');
         if (faceContent) {
           const span = faceContent.querySelector('span');
+          // The face-down hole card has an empty span, so the inner check skips it
+          // naturally. After the player's decision the dealer flips the hole and draws
+          // more cards — those all become face-up and we want to read them so the panel
+          // can show the full hand once the round plays out.
           if (span && span.textContent.trim()) {
             const value = parseCardValue(span);
             if (value !== null) {
               dealer.push(value);
-              break;
             }
           }
         }
@@ -51,7 +62,26 @@
     }
 
     if (playerContainer) {
-      const playerCards = playerContainer.querySelectorAll('[data-testid^="card-"]');
+      // Split detection: when the player splits, Stake renders multiple `.hand-wrap`
+      // children inside `[data-testid="player"]`, each with its own `card-1` / `card-2`
+      // testids (numbering restarts per hand). The currently-active hand is the one
+      // whose card faces carry the `.active` class (inactive hands' faces have `.none`).
+      // Scope the card scan to just that hand-wrap, otherwise we'd read both hands flat
+      // and compute a nonsense bust total.
+      const handWraps = playerContainer.querySelectorAll('.hand-wrap');
+      let playerScope = playerContainer;
+      if (handWraps.length > 1) {
+        // Split in progress: REQUIRE an identifiable active hand. If we can't find one
+        // (transient animation frame between hands), return empty so the loop holds the
+        // prior frame — much safer than reading both hands flat.
+        const activeFace = playerContainer.querySelector('.hand-wrap .face.active');
+        const activeHand = activeFace ? activeFace.closest('.hand-wrap') : null;
+        if (!activeHand) {
+          return { player: [], dealer: dealer.length > 0 ? dealer[0] : null, dealerAll: dealer };
+        }
+        playerScope = activeHand;
+      }
+      const playerCards = playerScope.querySelectorAll('[data-testid^="card-"]');
       for (const card of playerCards) {
         const faceContent = card.querySelector('.face-content');
         if (faceContent) {
@@ -66,7 +96,48 @@
       }
     }
 
-    return { player, dealer: dealer.length > 0 ? dealer[0] : null };
+    // `dealer` is the single up-card (what strategy + EV math need at decision time).
+    // `dealerAll` is the full face-up dealer hand (just `[upCard]` during the player's
+    // turn, grows as the dealer flips the hole and draws on a settled round). The
+    // overlay shows dealerAll so the user can see the dealer's full play-out.
+    return {
+      player,
+      dealer: dealer.length > 0 ? dealer[0] : null,
+      dealerAll: dealer
+    };
+  }
+
+  // True iff Stake currently has any action button enabled — i.e. we're awaiting the
+  // player's decision. Between rounds all four action buttons are `disabled` and only
+  // Bet is live.
+  function isPlayerTurn() {
+    const actions = document.querySelectorAll('button[data-testid="action"]');
+    for (const b of actions) {
+      if (!b.disabled) return true;
+    }
+    return false;
+  }
+
+  // True iff the Bet button is enabled — only true when the round is truly settled and
+  // Stake is waiting for the player to wager again. During deal animations and dealer
+  // play-out the Bet button is also disabled, so this is the clean "round over" signal.
+  function isBetEnabled() {
+    const b = document.querySelector('button[data-testid="bet-button"]');
+    return !!(b && !b.disabled);
+  }
+
+  // True iff Stake is currently prompting for an insurance decision. The signal is an
+  // *enabled* action button whose label contains "insurance" (Accept insurance / No
+  // insurance). The outer `[data-testid="actions-insurance"]` container persists in the
+  // DOM even after the decision (it's the same container that later hosts Hit/Stand/
+  // Split/Double), so we can't gate on the container's presence — we have to look at
+  // the actual buttons.
+  function isInsurancePrompt() {
+    const buttons = document.querySelectorAll('button[data-testid="action"]');
+    for (const b of buttons) {
+      if (!b.disabled && /insurance/i.test(b.textContent)) return true;
+    }
+    return false;
   }
 
   const hardStrategy = {
@@ -160,17 +231,12 @@
     return "HIT";
   }
 
-  // Infinite-shoe card distribution: 4/13 weight for ten-valued cards (10, J, Q, K)
-  // and 1/13 for everything else. Hoisted to module scope so the EV functions can all
-  // reach it without re-allocating per call.
   const cardProbs = {
     2: 1/13, 3: 1/13, 4: 1/13, 5: 1/13, 6: 1/13, 7: 1/13, 8: 1/13, 9: 1/13,
     10: 4/13,
     "A": 1/13
   };
 
-  // Monte Carlo of the dealer playing out from a given up-card under S17 rules.
-  // Returns a probability distribution over final dealer totals (17/18/19/20/21/bust).
   function calculateDealerOutcomes(dealerUpCard) {
     const outcomes = {};
     const simulations = 10000;
@@ -205,8 +271,6 @@
     return outcomes;
   }
 
-  // Exact EV of standing on `playerTotal` against the simulated dealer distribution.
-  // ev is expressed in units of the initial bet: +1 for a win, 0 for a push, -1 for a loss.
   function standOutcome(playerTotal, dealerOutcomes) {
     let win = dealerOutcomes.bust || 0;
     let push = 0;
@@ -221,8 +285,6 @@
     return { win, push, loss, ev: win - loss };
   }
 
-  // Apply a single draw to a {total, soft} state, demoting any usable ace if the new
-  // total would otherwise bust.
   function drawCard(total, soft, card) {
     if (card === "A") {
       if (total + 11 <= 21) return { total: total + 11, soft: true, bust: false };
@@ -234,9 +296,6 @@
     return { total: t, soft: false, bust: true };
   }
 
-  // Double: take exactly one card, then stand. Multiply by 2 because the stake is doubled —
-  // this is what puts the Double EV on the same scale as Stand/Hit so the overlay can
-  // compare them apples-to-apples.
   function calculateDoubleEV(player, dealerOutcomes) {
     const { total, soft } = handState(player);
     let ev = 0;
@@ -249,10 +308,6 @@
     return 2 * ev;
   }
 
-  // Hit: take one card, then optimally choose to hit-again or stand. Recurses through the
-  // hit-tree, memoizing on (total, soft) since EV is independent of the path that got there.
-  // This is the genuinely-different computation from Double — at every intermediate node we
-  // pick the max(stand, hit) rather than forcing a stand.
   function calculateHitEV(player, dealerOutcomes) {
     const { total, soft } = handState(player);
     const memo = new Map();
@@ -299,7 +354,10 @@
   let overlayBox = null;
 
   function createOverlay() {
-    if (overlayBox) return;
+    // Re-mounting (e.g. after a console re-paste) must not stack overlays. Remove
+    // any prior one before creating a fresh element.
+    const prior = document.getElementById("bj-helper-overlay");
+    if (prior) prior.remove();
 
     overlayBox = document.createElement("div");
     overlayBox.id = "bj-helper-overlay";
@@ -311,7 +369,7 @@
             <span class="bj-value" id="bj-player-hand">-</span>
           </div>
           <div class="bj-hand-row">
-            <span class="bj-label">Dealer Card:</span>
+            <span class="bj-label">Dealer:</span>
             <span class="bj-value" id="bj-dealer-card">-</span>
           </div>
         </div>
@@ -347,7 +405,7 @@
     style.textContent = `
       #bj-helper-overlay {
         position: fixed;
-        top: 20px;
+        top: 80px;
         right: 20px;
         width: 320px;
         background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
@@ -460,8 +518,11 @@
     document.body.appendChild(overlayBox);
   }
 
-  function shouldShowInsurance(playerHand, dealerCard) {
-    return dealerCard === "A" && playerHand && playerHand.length === 2;
+  function shouldShowInsurance() {
+    // Real DOM signal — only show the insurance section while Stake is actually
+    // prompting for the decision. The previous heuristic (dealer A + 2-card player)
+    // over-fired across the whole hand instead of just the prompt window.
+    return isInsurancePrompt();
   }
 
   function getInsuranceRecommendation() {
@@ -488,20 +549,30 @@
     el.classList.add(ev >= 0 ? "pos" : "neg");
   }
 
-  function updateOverlay(move, playerHand, dealerCard, evs, legality) {
+  function updateOverlay(move, playerHand, dealerCard, evs, legality, dealerAll) {
     if (!overlayBox) createOverlay();
 
     const formatHand = (cards) => cards.map(c => c === "A" ? "A" : c).join(", ");
 
     document.getElementById("bj-player-hand").textContent =
       playerHand ? formatHand(playerHand) : "-";
-    document.getElementById("bj-dealer-card").textContent =
-      dealerCard ? (dealerCard === "A" ? "A" : dealerCard) : "-";
+
+    // Prefer the full dealer hand for display so the user can see the play-out after
+    // the round; fall back to the single up-card during decision time.
+    const dealerEl = document.getElementById("bj-dealer-card");
+    if (dealerAll && dealerAll.length > 1) {
+      dealerEl.textContent = formatHand(dealerAll);
+    } else if (dealerCard) {
+      dealerEl.textContent = dealerCard === "A" ? "A" : dealerCard;
+    } else {
+      dealerEl.textContent = "-";
+    }
+
     document.getElementById("bj-move").textContent = move || "-";
 
     const insuranceEl = document.getElementById("bj-insurance");
     const insuranceRecEl = document.getElementById("bj-insurance-rec");
-    if (shouldShowInsurance(playerHand, dealerCard)) {
+    if (shouldShowInsurance()) {
       insuranceEl.style.display = "block";
       insuranceRecEl.textContent = getInsuranceRecommendation();
     } else {
@@ -514,8 +585,6 @@
       setEVCell("bj-prob-hit", evs.evHit, true);
       setEVCell("bj-prob-double", evs.evDouble, canDouble);
 
-      // Highlight the highest-EV legal action so the recommended move is also visually
-      // anchored on the EV row that justifies it.
       const candidates = [
         { id: "bj-prob-stand", ev: evs.evStand },
         { id: "bj-prob-hit", ev: evs.evHit }
@@ -553,10 +622,10 @@
   createOverlay();
 
   function loop() {
+    if (!isCurrent()) return;
     try {
       const currentState = getCardState();
-      const { player, dealer } = readCards();
-
+      const { player, dealer, dealerAll } = readCards();
       const hasCards = player.length > 0 || dealer;
 
       if (currentState !== lastCardState) {
@@ -582,10 +651,27 @@
         return;
       }
 
-      const move = getMove(player, dealer);
-      const evs = calculateEVs(player, dealer);
-      const legality = { canDouble: player.length === 2 };
-      updateOverlay(move, player, dealer, evs, legality);
+      // Resting states after cards have stabilized:
+      //   - insurance prompt active → recommend DECLINE, suppress regular move/EV
+      //   - any other action button enabled → player's normal decision → compute and show
+      //   - all actions disabled + Bet enabled → round truly settled → "Round complete"
+      //   - everything disabled → mid-animation (deal / dealer play-out) → hold prior frame
+      // The last case is what was causing the overlay flash: Stake briefly disables all
+      // action buttons during card-dealing animation, which made the overlay flip to
+      // "Round complete" and back.
+      if (isInsurancePrompt()) {
+        // Accept/No insurance buttons share `data-testid="action"`, so isPlayerTurn()
+        // also fires here — but the real decision is yes/no on insurance, not Hit/Stand.
+        updateOverlay("DECLINE", player, dealer, null, null, dealerAll);
+      } else if (isPlayerTurn()) {
+        const move = getMove(player, dealer);
+        const evs = calculateEVs(player, dealer);
+        const legality = { canDouble: player.length === 2 };
+        updateOverlay(move, player, dealer, evs, legality, dealerAll);
+      } else if (isBetEnabled()) {
+        updateOverlay("Round complete", player, dealer, null, null, dealerAll);
+      }
+      // else: animating — leave the overlay unchanged this tick.
     } catch (e) {
     }
   }
